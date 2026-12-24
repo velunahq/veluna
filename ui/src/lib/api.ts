@@ -739,16 +739,18 @@ export const getPlaylistMore = (token: string) =>
 /** `token` is `PlaylistPage.suggestions`, the last batch's `refresh`, or nothing at all. */
 export const getPlaylistSuggestions = (playlistId: string, token?: string, seedVideoId?: string) =>
 	invoke<PlaylistSuggestions>('get_playlist_suggestions', { playlistId, token, seedVideoId });
-/** Enhanced recommendations seeded directly from the songs in the playlist. */
+/** Enhanced recommendations powered by YouTube Music's own recommendation algorithm. */
 export const getEnhancedRecommendations = (
 	seedVideoIds: string[],
 	existingVideoIds: string[],
-	playlistId?: string
+	playlistId?: string,
+	suggestionsToken?: string | null
 ) =>
 	invoke<SongItem[]>('get_enhanced_recommendations', {
 		seedVideoIds,
 		existingVideoIds,
-		playlistId: playlistId ?? null
+		playlistId: playlistId ?? null,
+		suggestionsToken: suggestionsToken ?? null
 	});
 /**
  * videoId → the ids of the playlists you own that hold it. Read straight from local SQLite, so it

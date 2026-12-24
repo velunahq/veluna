@@ -223,15 +223,83 @@ pub(crate) fn tune_webview_labelled(app: &tauri::AppHandle, label: &str, media: 
     }
 }
 
-/// Pull the main window back onto a display if the window-state plugin restored it somewhere that
-/// no longer exists (#459). The plugin keeps a saved position when any one corner lands on a
-/// monitor, so after a layout change the window could come back with only its invisible resize
-/// border on screen and no titlebar to drag. Called from `setup`: the plugin has restored by then
-/// (it runs as the window is built, just before), and the window is still hidden.
+const DEFAULT_MAIN_WIDTH: f64 = 1200.0;
+const DEFAULT_MAIN_HEIGHT: f64 = 800.0;
+const MIN_MAIN_WIDTH: f64 = 900.0;
+const MIN_MAIN_HEIGHT: f64 = 620.0;
+const SIZE_SLACK: f64 = 4.0;
+
+/// Returns `Some((target_w, target_h))` in logical pixels when the window's restored size is
+/// collapsed/corrupted (e.g. a minimized ~160x28 taskbar rect saved by window-state on Windows),
+/// or `None` when the size is already valid.
+fn sane_restore_size(
+    logical_w: f64,
+    logical_h: f64,
+    work_area: Option<(f64, f64)>,
+    allow_zero: bool,
+) -> Option<(f64, f64)> {
+    if allow_zero && logical_w == 0.0 && logical_h == 0.0 {
+        return None;
+    }
+    let (min_w, min_h) = match work_area {
+        Some((aw, ah)) if aw > 0.0 && ah > 0.0 => (
+            MIN_MAIN_WIDTH.min(aw * 0.85).max(400.0),
+            MIN_MAIN_HEIGHT.min(ah * 0.85).max(300.0),
+        ),
+        _ => (MIN_MAIN_WIDTH, MIN_MAIN_HEIGHT),
+    };
+    if logical_w >= min_w - SIZE_SLACK && logical_h >= min_h - SIZE_SLACK {
+        return None;
+    }
+    let (tw, th) = match work_area {
+        Some((aw, ah)) if aw > 0.0 && ah > 0.0 => {
+            (DEFAULT_MAIN_WIDTH.min(aw), DEFAULT_MAIN_HEIGHT.min(ah))
+        }
+        _ => (DEFAULT_MAIN_WIDTH, DEFAULT_MAIN_HEIGHT),
+    };
+    Some((tw.max(1.0), th.max(1.0)))
+}
+
+/// Guard the main window against both a collapsed/corrupted restored size (e.g. ~160x28 saved
+/// while minimized on Windows) and an off-screen restored position (#459).
 ///
 /// Wayland gives the app no real position and ignores `center`, which is fine: the compositor
-/// places the window there, so the bug cannot happen.
-fn keep_on_screen(w: &tauri::WebviewWindow) {
+/// places the window there.
+pub(crate) fn ensure_sane_window(w: &tauri::WebviewWindow) {
+    if w.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let scale = w.scale_factor().unwrap_or(1.0).max(0.5);
+    let work_area = w
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| w.primary_monitor().ok().flatten())
+        .map(|m| {
+            let wa = m.work_area();
+            (wa.size.width as f64 / scale, wa.size.height as f64 / scale)
+        });
+    if let Ok(size) = w.inner_size().or_else(|_| w.outer_size()) {
+        let logical_w = size.width as f64 / scale;
+        let logical_h = size.height as f64 / scale;
+        let allow_zero = !w.is_visible().unwrap_or(false);
+        if let Some((tw, th)) = sane_restore_size(logical_w, logical_h, work_area, allow_zero) {
+            tracing::warn!(
+                width = size.width,
+                height = size.height,
+                scale,
+                target_w = tw,
+                target_h = th,
+                "main window has invalid tiny size, resetting to default"
+            );
+            if w.is_maximized().unwrap_or(false) {
+                let _ = w.unmaximize();
+            }
+            let _ = w.set_size(tauri::LogicalSize::new(tw, th));
+            let _ = w.center();
+            return;
+        }
+    }
     let (Ok(p), Ok(size)) = (w.outer_position(), w.outer_size()) else { return };
     if mini::on_a_display(w, p, size) {
         return;
@@ -621,7 +689,7 @@ pub fn run() {
                 let w =
                     http::proxied(tauri::WebviewWindowBuilder::from_config(&handle, config)?)
                         .build()?;
-                keep_on_screen(&w);
+                ensure_sane_window(&w);
             }
             let cookie = db.get_setting("session_cookie").filter(|s| !s.is_empty());
             let data_sync_id = state::persisted_data_sync_id(&db);
@@ -958,7 +1026,11 @@ pub fn run() {
                     tauri::async_runtime::spawn(async move {
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         if !w.is_visible().unwrap_or(true) {
+                            if w.is_minimized().unwrap_or(false) {
+                                let _ = w.unminimize();
+                            }
                             let _ = w.show();
+                            ensure_sane_window(&w);
                         }
                     });
                 }
@@ -1349,7 +1421,10 @@ fn spawn_event_pump(
 
 #[cfg(test)]
 mod tests {
-    use super::{close_hides, PositionThrottle};
+    use super::{
+        close_hides, sane_restore_size, PositionThrottle, DEFAULT_MAIN_HEIGHT, DEFAULT_MAIN_WIDTH,
+        MIN_MAIN_HEIGHT, MIN_MAIN_WIDTH,
+    };
     use std::time::{Duration, Instant};
 
     #[tauri::command]
@@ -1462,5 +1537,49 @@ mod tests {
         let mut t = PositionThrottle::new();
         // NaN last_pos (fresh throttle) → always emits on the very first tick, even at t=now.
         assert!(t.should_emit(5.0, Instant::now()));
+    }
+
+    #[test]
+    fn sane_restore_size_resets_collapsed_window() {
+        assert_eq!(
+            sane_restore_size(160.0, 28.0, Some((1920.0, 1040.0)), false),
+            Some((DEFAULT_MAIN_WIDTH, DEFAULT_MAIN_HEIGHT))
+        );
+    }
+
+    #[test]
+    fn sane_restore_size_handles_zero_by_visibility() {
+        assert_eq!(sane_restore_size(0.0, 0.0, Some((1920.0, 1040.0)), true), None);
+        assert_eq!(
+            sane_restore_size(0.0, 0.0, Some((1920.0, 1040.0)), false),
+            Some((DEFAULT_MAIN_WIDTH, DEFAULT_MAIN_HEIGHT))
+        );
+    }
+
+    #[test]
+    fn sane_restore_size_preserves_valid_and_slack_sizes() {
+        assert_eq!(sane_restore_size(1100.0, 720.0, Some((1920.0, 1040.0)), false), None);
+        assert_eq!(sane_restore_size(900.0, 620.0, Some((1920.0, 1040.0)), false), None);
+        assert_eq!(sane_restore_size(898.5, 619.0, Some((1920.0, 1040.0)), false), None);
+    }
+
+    #[test]
+    fn sane_restore_size_clamps_to_small_work_area() {
+        assert_eq!(
+            sane_restore_size(160.0, 28.0, Some((1024.0, 600.0)), false),
+            Some((1024.0, 600.0))
+        );
+        assert_eq!(sane_restore_size(900.0, 560.0, Some((1024.0, 600.0)), false), None);
+    }
+
+    #[test]
+    fn window_size_constants_match_tauri_conf() {
+        let base: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let win = base["app"]["windows"][0].as_object().unwrap();
+        assert_eq!(win["width"].as_f64(), Some(DEFAULT_MAIN_WIDTH));
+        assert_eq!(win["height"].as_f64(), Some(DEFAULT_MAIN_HEIGHT));
+        assert_eq!(win["minWidth"].as_f64(), Some(MIN_MAIN_WIDTH));
+        assert_eq!(win["minHeight"].as_f64(), Some(MIN_MAIN_HEIGHT));
     }
 }

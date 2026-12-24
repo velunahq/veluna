@@ -783,8 +783,11 @@ pub async fn show_main(state: St<'_>, window: tauri::WebviewWindow) -> Result<bo
     if crate::should_start_minimized(&state.db) {
         return Ok(false);
     }
+    if window.is_minimized().unwrap_or(false) {
+        window.unminimize().map_err(|e| e.to_string())?;
+    }
     window.show().map_err(|e| e.to_string())?;
-    window.unminimize().map_err(|e| e.to_string())?;
+    crate::ensure_sane_window(&window);
     window.set_focus().map_err(|e| e.to_string())?;
     crate::tray::set_main_visible(window.app_handle(), true);
     Ok(true)
@@ -1391,149 +1394,297 @@ pub async fn get_playlist_suggestions(
         .map_err(|e| e.to_string())
 }
 
-/// Enhanced playlist recommendations: seeds directly from the tracks inside the playlist,
-/// querying track radios in parallel and interleaving similar songs while filtering out
-/// existing tracks.
+/// Pick representative seed tracks for Enhance: up to 2 of the user's most-played songs inside
+/// this playlist (when play counts exist), with the remaining slots spread evenly across the rest
+/// of the list so recommendations reflect both personal taste and the whole playlist.
+fn pick_enhance_seeds(
+    valid_seeds: &[String],
+    play_counts: &std::collections::HashMap<String, i64>,
+    max_seeds: usize,
+) -> Vec<String> {
+    if valid_seeds.len() <= max_seeds {
+        return valid_seeds.to_vec();
+    }
+
+    let mut chosen: Vec<String> = Vec::with_capacity(max_seeds);
+    let mut chosen_set: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
+    // Up to 2 highest-play-count tracks from this playlist (ties broken by earlier index).
+    let mut played: Vec<(usize, i64)> = valid_seeds
+        .iter()
+        .enumerate()
+        .filter_map(|(i, id)| {
+            let c = play_counts.get(id).copied().unwrap_or(0);
+            (c > 0).then_some((i, c))
+        })
+        .collect();
+    played.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    for (idx, _) in played.into_iter().take(2.min(max_seeds)) {
+        let id = &valid_seeds[idx];
+        if chosen_set.insert(id.as_str()) {
+            chosen.push(id.clone());
+        }
+    }
+
+    let remaining_slots = max_seeds.saturating_sub(chosen.len());
+    if remaining_slots > 0 {
+        let pool: Vec<&String> =
+            valid_seeds.iter().filter(|id| !chosen_set.contains(id.as_str())).collect();
+        if pool.len() <= remaining_slots {
+            for id in pool {
+                chosen.push(id.clone());
+            }
+        } else {
+            let total = pool.len();
+            for i in 0..remaining_slots {
+                let idx = (i * total) / remaining_slots;
+                let id = pool[idx.min(total - 1)];
+                if chosen_set.insert(id.as_str()) {
+                    chosen.push(id.clone());
+                }
+            }
+        }
+    }
+
+    chosen
+}
+
+fn norm_primary_artist(artists: &str) -> String {
+    let raw = artists.trim().to_lowercase();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let first = raw
+        .split([',', '&', '•'])
+        .next()
+        .unwrap_or(&raw)
+        .split(" feat.")
+        .next()
+        .unwrap_or(&raw)
+        .trim();
+    first.to_owned()
+}
+
+fn norm_song_key(item: &SongItem) -> Option<(String, String)> {
+    let title = item.title.trim().to_lowercase();
+    if title.is_empty() {
+        return None;
+    }
+    let artist = norm_primary_artist(&item.artists);
+    Some((title, artist))
+}
+
+/// Rank and deduplicate YouTube-sourced recommendation pools using multi-source consensus,
+/// normalized title+artist deduplication, and a soft per-artist diversity cap.
+fn rank_enhanced_candidates(
+    sources: Vec<(f64, Vec<SongItem>)>,
+    existing: &std::collections::HashSet<String>,
+    cap: usize,
+) -> Vec<SongItem> {
+    struct Entry {
+        item: SongItem,
+        score: f64,
+        first_seen: usize,
+    }
+
+    let mut by_id: std::collections::HashMap<String, Entry> = std::collections::HashMap::new();
+    let mut seq = 0usize;
+
+    for (weight, items) in sources {
+        for (pos, item) in items.into_iter().enumerate() {
+            if item.video_id.is_empty() || existing.contains(&item.video_id) {
+                continue;
+            }
+            let contrib = weight + (1.0 / (pos as f64 + 2.0));
+            if let Some(entry) = by_id.get_mut(&item.video_id) {
+                entry.score += contrib;
+            } else {
+                let first_seen = seq;
+                seq += 1;
+                by_id.insert(item.video_id.clone(), Entry { item, score: contrib, first_seen });
+            }
+        }
+    }
+
+    let mut ranked: Vec<Entry> = by_id.into_values().collect();
+    ranked.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.first_seen.cmp(&b.first_seen))
+    });
+
+    let mut out: Vec<SongItem> = Vec::with_capacity(cap.min(ranked.len()));
+    let mut overflow: Vec<SongItem> = Vec::new();
+    let mut seen_keys: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let mut artist_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+
+    for entry in ranked {
+        let key = norm_song_key(&entry.item);
+        if let Some(ref k) = key {
+            if seen_keys.contains(k) {
+                continue;
+            }
+        }
+        let artist = norm_primary_artist(&entry.item.artists);
+        if !artist.is_empty() && artist_counts.get(&artist).copied().unwrap_or(0) >= 2 {
+            overflow.push(entry.item);
+            continue;
+        }
+        if let Some(k) = key {
+            seen_keys.insert(k);
+        }
+        if !artist.is_empty() {
+            *artist_counts.entry(artist).or_insert(0) += 1;
+        }
+        out.push(entry.item);
+        if out.len() >= cap {
+            return out;
+        }
+    }
+
+    if out.len() < 15 {
+        for item in overflow {
+            let key = norm_song_key(&item);
+            if let Some(ref k) = key {
+                if !seen_keys.insert(k.clone()) {
+                    continue;
+                }
+            }
+            out.push(item);
+            if out.len() >= cap {
+                break;
+            }
+        }
+    }
+
+    out
+}
+
+/// Enhanced playlist recommendations powered by YouTube Music's own recommendation algorithm:
+/// blends the native playlist suggestions shelf, whole-playlist radio, and taste-weighted
+/// parallel track radios (prioritizing the user's most-played songs in this playlist).
 #[tauri::command]
 pub async fn get_enhanced_recommendations(
     state: St<'_>,
     seed_video_ids: Vec<String>,
     existing_video_ids: Vec<String>,
     playlist_id: Option<String>,
+    suggestions_token: Option<String>,
 ) -> Result<Vec<SongItem>, String> {
     let app = state.inner().clone();
     let client = metadata_client(&app)?;
+    let wants_video = crate::state::wants_video(&app.db);
+    let play_counts: std::collections::HashMap<String, i64> =
+        app.db.play_counts(0).into_iter().collect();
 
     let mut seen_seeds = std::collections::HashSet::new();
     let valid_seeds: Vec<String> = seed_video_ids
         .into_iter()
-        .filter(|id| !id.is_empty() && !crate::local::is_local_song(id) && seen_seeds.insert(id.clone()))
+        .filter(|id| {
+            !id.is_empty() && !crate::local::is_local_song(id) && seen_seeds.insert(id.clone())
+        })
         .collect();
 
     let existing: std::collections::HashSet<String> = existing_video_ids.into_iter().collect();
+    let seeds = pick_enhance_seeds(&valid_seeds, &play_counts, 5);
 
-    // Pick up to 5 representative seeds from across the playlist
-    let seeds: Vec<String> = if valid_seeds.len() <= 5 {
-        valid_seeds
-    } else {
-        let total = valid_seeds.len();
-        let step = total / 5;
-        (0..5)
-            .map(|i| valid_seeds[(i * step).min(total - 1)].clone())
-            .collect()
+    // Source A: YouTube Music's native playlist suggestions shelf
+    let shelf_fut = async {
+        let pl_id = playlist_id.as_deref()?;
+        if pl_id.starts_with("local_") || pl_id == LIKED_MUSIC_ID || pl_id == "on_repeat" {
+            return None;
+        }
+        let tok = suggestions_token.as_deref().filter(|t| !t.is_empty())?;
+        let res = app.it.playlist_suggestions(client, pl_id, Some(tok)).await.ok()?;
+        let mut items = res.items;
+        for item in &mut items {
+            crate::state::prefer_version(item, wants_video);
+        }
+        (!items.is_empty()).then_some(items)
     };
 
-    // Fetch radio recommendations for each seed in parallel
-    let mut futures = Vec::new();
-    for seed in &seeds {
-        let app_clone = app.clone();
-        let s = seed.clone();
-        futures.push(async move {
-            let client = match metadata_client(&app_clone) {
-                Ok(c) => c,
-                Err(_) => return None,
-            };
-            let radio_id = format!("RDAMVM{s}");
-            if let Ok(next) = app_clone.it.next(client, Some(&s), Some(&radio_id)).await {
-                if next.items.len() > 1 {
-                    return Some(next);
-                }
-                if let Some(ref mix) = next.automix_playlist_id {
-                    if let Ok(page) = app_clone.it.next(client, Some(&s), Some(mix)).await {
-                        if page.items.len() > 1 {
-                            return Some(page);
+    // Source B: Whole-playlist YouTube radio (RDAMPL…)
+    let playlist_radio_fut = async {
+        let pl_id = playlist_id.as_deref()?;
+        if pl_id.starts_with("local_") || pl_id == "on_repeat" {
+            return None;
+        }
+        let bare = pl_id.strip_prefix("VL").unwrap_or(pl_id);
+        let radio_id =
+            if bare.starts_with("RD") { bare.to_owned() } else { format!("RDAMPL{bare}") };
+        let next = app.it.next(client, None, Some(&radio_id)).await.ok()?;
+        let mut items = next.items;
+        for item in &mut items {
+            crate::state::prefer_version(item, wants_video);
+        }
+        (!items.is_empty()).then_some(items)
+    };
+
+    // Source C: Parallel track radios seeded from the playlist (taste-weighted)
+    let track_radios_fut = async {
+        let mut futures = Vec::with_capacity(seeds.len());
+        for seed in &seeds {
+            let app_clone = app.clone();
+            let s = seed.clone();
+            futures.push(async move {
+                let client = metadata_client(&app_clone).ok()?;
+                let radio_id = format!("RDAMVM{s}");
+                if let Ok(next) = app_clone.it.next(client, Some(&s), Some(&radio_id)).await {
+                    if next.items.len() > 1 {
+                        return Some((s, next.items));
+                    }
+                    if let Some(ref mix) = next.automix_playlist_id {
+                        if let Ok(page) = app_clone.it.next(client, Some(&s), Some(mix)).await {
+                            if page.items.len() > 1 {
+                                return Some((s, page.items));
+                            }
                         }
                     }
                 }
-            }
-            if let Ok(bare) = app_clone.it.next(client, Some(&s), None).await {
-                if let Some(ref mix) = bare.automix_playlist_id {
-                    if let Ok(page) = app_clone.it.next(client, Some(&s), Some(mix)).await {
-                        if page.items.len() > 1 {
-                            return Some(page);
+                if let Ok(bare) = app_clone.it.next(client, Some(&s), None).await {
+                    if let Some(ref mix) = bare.automix_playlist_id {
+                        if let Ok(page) = app_clone.it.next(client, Some(&s), Some(mix)).await {
+                            if page.items.len() > 1 {
+                                return Some((s, page.items));
+                            }
                         }
                     }
+                    if bare.items.len() > 1 {
+                        return Some((s, bare.items));
+                    }
                 }
-                if bare.items.len() > 1 {
-                    return Some(bare);
-                }
-            }
-            None
-        });
+                None
+            });
+        }
+        futures_util::future::join_all(futures).await
+    };
+
+    let (shelf_res, playlist_radio_res, track_radios_res) =
+        tokio::join!(shelf_fut, playlist_radio_fut, track_radios_fut);
+
+    let mut sources: Vec<(f64, Vec<SongItem>)> = Vec::new();
+    if let Some(items) = shelf_res {
+        sources.push((3.0, items));
     }
-
-    let results = futures_util::future::join_all(futures).await;
-
-    // Collect batches of similar songs per seed (excluding the seed itself and existing tracks)
-    let mut candidate_lists: Vec<Vec<SongItem>> = Vec::new();
-    for (i, res) in results.into_iter().enumerate() {
-        if let Some(next) = res {
-            let seed_id = &seeds[i];
-            let candidates: Vec<SongItem> = next
-                .items
-                .into_iter()
-                .filter(|item| item.video_id != *seed_id && !existing.contains(&item.video_id))
-                .collect();
-            if !candidates.is_empty() {
-                candidate_lists.push(candidates);
-            }
+    if let Some(items) = playlist_radio_res {
+        sources.push((2.5, items));
+    }
+    for res in track_radios_res.into_iter().flatten() {
+        let (seed_id, mut items) = res;
+        items.retain(|i| i.video_id != seed_id);
+        for item in &mut items {
+            crate::state::prefer_version(item, wants_video);
+        }
+        if !items.is_empty() {
+            sources.push((2.0, items));
         }
     }
 
-    // Interleave candidate songs from each seed so the recommendations represent the whole playlist
-    let mut final_recs: Vec<SongItem> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let max_len = candidate_lists.iter().map(|l| l.len()).max().unwrap_or(0);
-
-    for idx in 0..max_len {
-        for list in &candidate_lists {
-            if let Some(item) = list.get(idx) {
-                if !seen.contains(&item.video_id) {
-                    seen.insert(item.video_id.clone());
-                    final_recs.push(item.clone());
-                    if final_recs.len() >= 25 {
-                        return Ok(final_recs);
-                    }
-                }
-            }
-        }
-    }
-
-    // Fallback if individual seeds yielded no non-duplicate tracks: try playlist suggestions / radio
-    if final_recs.is_empty() {
-        if let Some(ref pl_id) = playlist_id {
-            if !pl_id.starts_with("local_") && pl_id != LIKED_MUSIC_ID && pl_id != "on_repeat" {
-                if let Ok(res) = app.it.playlist_suggestions(client, pl_id, None).await {
-                    let filtered: Vec<SongItem> = res
-                        .items
-                        .into_iter()
-                        .filter(|i| !existing.contains(&i.video_id))
-                        .collect();
-                    if !filtered.is_empty() {
-                        return Ok(filtered);
-                    }
-                }
-                let bare = pl_id.strip_prefix("VL").unwrap_or(pl_id);
-                let radio_id = if bare.starts_with("RD") {
-                    bare.to_owned()
-                } else {
-                    format!("RDAMPL{bare}")
-                };
-                if let Ok(next) = app.it.next(client, None, Some(&radio_id)).await {
-                    let filtered: Vec<SongItem> = next
-                        .items
-                        .into_iter()
-                        .filter(|i| !existing.contains(&i.video_id))
-                        .collect();
-                    if !filtered.is_empty() {
-                        return Ok(filtered);
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(final_recs)
+    Ok(rank_enhanced_candidates(sources, &existing, 25))
 }
 
 /// An album page. `id` is the album browseId (`MPRE…`).
@@ -3095,5 +3246,77 @@ mod tests {
             SongItem { video_id: "abc".into(), title: "Grace".into(), ..Default::default() }
         );
         assert_eq!(row.title, played.title, "the song itself survives");
+    }
+
+    fn song(id: &str, title: &str, artist: &str) -> SongItem {
+        SongItem {
+            video_id: id.into(),
+            title: title.into(),
+            artists: artist.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pick_enhance_seeds_prioritizes_top_plays_without_dupes() {
+        let seeds: Vec<String> = (0..10).map(|i| format!("v{i}")).collect();
+        let mut counts = std::collections::HashMap::new();
+        counts.insert("v7".into(), 12);
+        counts.insert("v3".into(), 5);
+        counts.insert("v9".into(), 2);
+
+        let picked = pick_enhance_seeds(&seeds, &counts, 5);
+        assert_eq!(picked.len(), 5);
+        assert_eq!(picked[0], "v7");
+        assert_eq!(picked[1], "v3");
+        let unique: std::collections::HashSet<&String> = picked.iter().collect();
+        assert_eq!(unique.len(), 5, "seeds must be unique");
+
+        let short = vec!["a".to_owned(), "b".to_owned()];
+        assert_eq!(pick_enhance_seeds(&short, &counts, 5), short);
+    }
+
+    #[test]
+    fn rank_enhanced_candidates_consensus_dedup_and_diversity() {
+        let existing: std::collections::HashSet<String> =
+            ["existing1".to_owned()].into_iter().collect();
+
+        // `consensus` appears in both shelf and radio -> should beat single-source `shelf_only`.
+        let shelf = vec![
+            song("existing1", "Already In", "A"),
+            song("shelf_only", "Shelf Track", "B"),
+            song("consensus", "Shared Pick", "C"),
+        ];
+        let radio = vec![
+            song("consensus", "Shared Pick", "C"),
+            song("consensus_dup", "Shared Pick", "C feat. Someone"),
+            song("artist_d_1", "D Song 1", "D"),
+            song("artist_d_2", "D Song 2", "D"),
+            song("artist_d_3", "D Song 3", "D"),
+            song("artist_e", "E Song", "E"),
+        ];
+        let ranked = rank_enhanced_candidates(vec![(3.0, shelf), (2.5, radio)], &existing, 25);
+        let ids: Vec<&str> = ranked.iter().map(|s| s.video_id.as_str()).collect();
+        assert!(!ids.contains(&"existing1"), "existing tracks excluded");
+        assert_eq!(ids[0], "consensus", "multi-source consensus ranks first");
+        assert!(!ids.contains(&"consensus_dup"), "normalized title+artist dedupes");
+
+        // Diversity cap: with plenty of distinct artists, no single artist exceeds 2 tracks.
+        let mut many_artists = Vec::new();
+        for i in 0..4 {
+            many_artists.push(song(&format!("spam_{i}"), &format!("Spam {i}"), "Spammer"));
+        }
+        for i in 0..16 {
+            many_artists.push(song(&format!("other_{i}"), &format!("Other {i}"), &format!("A{i}")));
+        }
+        let diverse = rank_enhanced_candidates(vec![(2.0, many_artists)], &existing, 25);
+        let spam_count = diverse.iter().filter(|s| s.artists == "Spammer").count();
+        assert_eq!(spam_count, 2, "primary pass caps a single artist at 2");
+
+        // Single-artist fallback: overflow still fills up to 15 so small pools aren't starved.
+        let single_artist: Vec<SongItem> =
+            (0..6).map(|i| song(&format!("solo_{i}"), &format!("Solo {i}"), "Only")).collect();
+        let fallback = rank_enhanced_candidates(vec![(2.0, single_artist)], &existing, 25);
+        assert_eq!(fallback.len(), 6, "overflow refills when fewer than 15 diverse picks");
     }
 }

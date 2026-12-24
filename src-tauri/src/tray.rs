@@ -46,8 +46,11 @@ pub fn set_available(val: bool) {
 pub fn show_main(app: &AppHandle) {
     crate::mini::close(app);
     if let Some(w) = app.get_webview_window("main") {
+        if w.is_minimized().unwrap_or(false) {
+            let _ = w.unminimize();
+        }
         let _ = w.show();
-        let _ = w.unminimize();
+        crate::ensure_sane_window(&w);
         let _ = w.set_focus();
         set_main_visible(app, true);
     }

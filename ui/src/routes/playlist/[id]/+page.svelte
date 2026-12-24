@@ -316,8 +316,15 @@
 			toast(t('toasts.enhanced_off'));
 			return;
 		}
-		if (enhancedItems.length === 0) {
+		const hasRemaining = enhancedItems.some(
+			(s) =>
+				!dismissedEnhanced.has(s.video_id) &&
+				!addedEnhanced.has(s.video_id) &&
+				!pl?.items.some((orig) => orig.video_id === s.video_id)
+		);
+		if (!hasRemaining) {
 			enhancing = true;
+			const reqId = id;
 			try {
 				const existingIds = (pl?.items ?? []).map((s) => s.video_id).filter(Boolean);
 				if (existingIds.length === 0 && (!id || id.startsWith('local_') || isOnRepeat)) {
@@ -325,10 +332,16 @@
 					enhancing = false;
 					return;
 				}
-				// Query recommendations seeded directly from the songs in this playlist
-				const recs = await api.getEnhancedRecommendations(existingIds, existingIds, id);
+				// Query YouTube's algorithm (suggestions shelf + playlist radio + taste-weighted track radios).
+				const recs = await api.getEnhancedRecommendations(
+					existingIds,
+					[...existingIds, ...dismissedEnhanced],
+					id,
+					pl?.suggestions
+				);
+				if (reqId !== id) return;
 				const have = new Set(existingIds);
-				enhancedItems = recs.filter((s) => !have.has(s.video_id));
+				enhancedItems = recs.filter((s) => !have.has(s.video_id) && !dismissedEnhanced.has(s.video_id));
 				if (enhancedItems.length === 0) {
 					toast(t('toasts.enhanced_no_results'));
 					enhancing = false;
@@ -337,9 +350,9 @@
 				enhanced = true;
 				toast.success(t('toasts.enhanced_on'));
 			} catch (e) {
-				toast.error(String(e));
+				if (reqId === id) toast.error(String(e));
 			} finally {
-				enhancing = false;
+				if (reqId === id) enhancing = false;
 			}
 		} else {
 			enhanced = true;
@@ -1290,7 +1303,7 @@
 										active={item.video_id === nowId}
 										onplay={() => playAll(n)}
 										onAdd={() => openAddToPlaylist(item)}
-										onRemove={isLiked || item.set_video_id
+										onRemove={!isEnhanced && (isLiked || item.set_video_id)
 											? () => removeTrack(item)
 											: undefined}
 									>
@@ -1298,14 +1311,24 @@
 											{#if isEnhanced}
 												<div class="flex items-center gap-1 pl-1">
 													<button
-														class="flex h-7 w-7 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-600 hover:bg-emerald-500 hover:text-white dark:text-emerald-400 dark:hover:bg-emerald-600 dark:hover:text-white transition"
+														type="button"
+														class="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-emerald-500/15 text-emerald-600 transition hover:bg-emerald-500 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-emerald-400 dark:hover:bg-emerald-600 dark:hover:text-white"
 														title={isLiked ? t('player.save_to_liked') : t('player.add_to_playlist')}
+														aria-label={isLiked ? t('player.save_to_liked') : t('player.add_to_playlist')}
 														onclick={async (e) => {
 															e.stopPropagation();
 															if (isLiked) {
-																toggleRating(item.video_id, 'LIKE');
-																addedEnhanced = new Set([...addedEnhanced, item.video_id]);
-																toast.success(t('toasts.liked'));
+																try {
+																	await setRating(item, 'like');
+																	if (pl && !pl.items.some((t) => t.video_id === item.video_id)) {
+																		pl = { ...pl, items: [item, ...pl.items] };
+																		cacheCurrent();
+																	}
+																	addedEnhanced = new Set([...addedEnhanced, item.video_id]);
+																	toast.success(t('toasts.liked'));
+																} catch (err) {
+																	toast.error(String(err));
+																}
 															} else if (editable) {
 																const ok = await addSuggestion(item);
 																if (ok) {
@@ -1317,17 +1340,19 @@
 															}
 														}}
 													>
-														<HugeiconsIcon icon={PlusSignIcon} class="h-4 w-4" />
+														<HugeiconsIcon icon={PlusSignIcon} class="h-4 w-4" aria-hidden="true" />
 													</button>
 													<button
-														class="flex h-7 w-7 items-center justify-center rounded-full text-muted-foreground hover:bg-destructive/15 hover:text-destructive transition"
+														type="button"
+														class="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition hover:bg-destructive/15 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
 														title={t('player.remove_recommendation')}
+														aria-label={t('player.remove_recommendation')}
 														onclick={(e) => {
 															e.stopPropagation();
 															dismissedEnhanced = new Set([...dismissedEnhanced, item.video_id]);
 														}}
 													>
-														<HugeiconsIcon icon={Cancel01Icon} class="h-3.5 w-3.5" />
+														<HugeiconsIcon icon={Cancel01Icon} class="h-3.5 w-3.5" aria-hidden="true" />
 													</button>
 												</div>
 											{/if}
