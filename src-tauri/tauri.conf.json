@@ -69,7 +69,7 @@
       "endpoints": [
         "https://github.com/velunahq/veluna/releases/latest/download/latest.json"
       ],
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEYyRkY2RDM2NUIxRTU5M0UKUldRK1dSNWJObTMvOGl6SDRKSDZ5R2pLZ1l6dGsvRFFkck1lZGd0ZDl3MEZZeVBIWm9rZmQzTmkK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI5QTBFRTI3MjUyNjZGOEIKUldTTGJ5WWxKKzZnS2EwUmVXRDRJSXpRZ1dmTVd2Q1RrSUJqeHZDL2w2WWcwNU1KSUNCMzJkK2YK",
       "windows": {
         "installMode": "passive"
       }
