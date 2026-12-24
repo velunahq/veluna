@@ -12,6 +12,7 @@ import {
 	adoptKinds,
 	arrangeSections,
 	empty,
+	filterPlaylists,
 	forgetSearch,
 	forgetIds,
 	freshen,
@@ -414,6 +415,52 @@ const range = (n: number, prefix: string) => Array.from({ length: n }, (_, i) =>
 	ok(p.searches[0] === 'q28', 'forgotten');
 	ok(hydrate({ searches: ['a', 3, 'b'] }).searches.join() === 'a,b', 'hydrate drops junk');
 	ok(hydrate({}).searches.length === 0, 'an older blob has none');
+}
+
+// --- playlist search ------------------------------------------------------------------------------
+{
+	const list = [
+		{ id: 'mid1', title: 'My Laptop Vibes' },
+		{ id: 'mid2', title: 'Autopilot Mode' },
+		{ id: 'emoji', title: '🏆 Top Hits | Tracklist' },
+		{ id: 'word', title: 'Evening Top Picks' },
+		{ id: 'prefix', title: 'Top 50 Global' },
+		{ id: 'exact', title: 'Top' },
+		{ id: 'diacritic', title: 'Café Chill' },
+		{ id: 'meta', title: 'Best (Remix) [2026] a+b*' },
+		{ id: 'empty', title: '' },
+		{ id: 'missing' }
+	];
+
+	const untouched = filterPlaylists(list, '   ');
+	ok(untouched === list, 'blank query returns the original list reference');
+
+	ok(
+		ids(filterPlaylists(list, 'top')).join() === 'exact,prefix,emoji,word,mid1,mid2',
+		'ranks exact > prefix > word-boundary/emoji > mid-word, preserving order within each tier'
+	);
+
+	ok(
+		ids(filterPlaylists(list, '  TOP   HITS  ')).join() === 'emoji',
+		'collapses whitespace, ignores case, and matches across leading emoji'
+	);
+
+	ok(
+		ids(filterPlaylists(list, 'cafe')).join() === 'diacritic',
+		'matches diacritics insensitively'
+	);
+
+	ok(
+		ids(filterPlaylists(list, '(remix)')).join() === 'meta' &&
+			ids(filterPlaylists(list, '[2026]')).join() === 'meta' &&
+			ids(filterPlaylists(list, 'a+b*')).join() === 'meta',
+		'regex metacharacters match literally without throwing'
+	);
+
+	ok(
+		filterPlaylists(list, 'zzznomatch').length === 0,
+		'excludes missing/empty titles for non-empty queries'
+	);
 }
 
 console.log('ok');

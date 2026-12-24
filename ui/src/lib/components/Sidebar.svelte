@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { scale } from 'svelte/transition';
@@ -11,6 +12,7 @@
 		Sun01Icon,
 		Moon02Icon,
 		Add01Icon,
+		Cancel01Icon,
 		PinIcon,
 		MusicNote01Icon,
 		ListRestartIcon,
@@ -26,7 +28,7 @@
 	import { thumb } from '$lib/thumb';
 	import PlaylistMenu from './PlaylistMenu.svelte';
 	import { library, personal, ui, openNewPlaylist, toggleSidebar } from '$lib/player.svelte';
-	import { mergeSaved, orderLibrary } from '$lib/personal';
+	import { filterPlaylists, mergeSaved, orderLibrary } from '$lib/personal';
 	import { t } from '$lib/i18n.svelte';
 	import { imp } from '$lib/import.svelte';
 
@@ -47,6 +49,68 @@
 	);
 	// How many of the leading rows are pinned — a rule under the last one explains the split.
 	const pinnedCount = $derived(playlists.filter((p) => personal.pins.includes(p.id)).length);
+
+	// Inline playlist search state.
+	let searchOpen = $state(false);
+	let playlistQuery = $state('');
+	let searchInput = $state<HTMLInputElement | null>(null);
+	let searchToggleEl = $state<HTMLElement | null>(null);
+	let searchWrap = $state<HTMLDivElement | null>(null);
+	let listEl = $state<HTMLDivElement | null>(null);
+	const isFiltering = $derived(playlistQuery.trim().length > 0);
+	const visiblePlaylists = $derived(filterPlaylists(playlists, playlistQuery));
+
+	$effect(() => {
+		playlistQuery;
+		if (listEl) listEl.scrollTop = 0;
+	});
+
+	$effect(() => {
+		if (collapsed) {
+			searchOpen = false;
+			playlistQuery = '';
+		}
+	});
+
+	async function openSearch() {
+		searchOpen = true;
+		await tick();
+		searchInput?.focus();
+	}
+
+	async function closeSearch(restoreFocus = false) {
+		playlistQuery = '';
+		searchOpen = false;
+		if (restoreFocus) {
+			await tick();
+			searchToggleEl?.focus();
+		}
+	}
+
+	function onSearchKeydown(e: KeyboardEvent) {
+		if (e.key === 'Escape') {
+			e.preventDefault();
+			e.stopPropagation();
+			if (playlistQuery) {
+				playlistQuery = '';
+			} else {
+				closeSearch(true);
+			}
+			return;
+		}
+		if (e.key === 'Enter' && visiblePlaylists.length > 0) {
+			e.preventDefault();
+			goto(playlistHref(visiblePlaylists[0]));
+			return;
+		}
+		if (e.key === 'ArrowDown') {
+			const first = listEl?.querySelector<HTMLAnchorElement>('a[href]');
+			if (first) {
+				e.preventDefault();
+				first.focus();
+			}
+		}
+	}
 
 	// YTM's library subtitle is "Owner • 20 tracks" and the rail is too narrow for both, so keep the
 	// count and drop the rest. Subtitles without a number (albums: "Album • Artist") stay whole.
@@ -205,14 +269,71 @@
 	     the list fill the space and scroll. Always there, signed out included: a playlist can be
 	     made on this machine without an account (#251). -->
 	<div class="mt-3 hidden min-h-0 flex-1 flex-col border-t pt-3 {wide('lg:flex')}">
-		<Button variant="outline" size="sm" class="mb-2 w-full gap-2" onclick={() => openNewPlaylist()}>
-			<HugeiconsIcon icon={Add01Icon} class="h-4 w-4" /> {t('nav.new_playlist')}
-		</Button>
+		<div class="mb-2 flex items-center gap-1.5">
+			{#if !searchOpen}
+				<Button
+					variant="outline"
+					size="sm"
+					class="min-w-0 flex-1 gap-1.5"
+					onclick={() => openNewPlaylist()}
+				>
+					<HugeiconsIcon icon={Add01Icon} class="h-4 w-4 shrink-0" aria-hidden="true" />
+					<span class="truncate">{t('nav.new_playlist')}</span>
+				</Button>
+				<Button
+					bind:ref={searchToggleEl}
+					variant="outline"
+					size="icon-sm"
+					class="shrink-0"
+					disabled={playlists.length === 0}
+					aria-label={t('library.search_playlists')}
+					title={t('library.search_playlists')}
+					aria-expanded={searchOpen}
+					onclick={openSearch}
+				>
+					<HugeiconsIcon icon={Search01Icon} class="h-4 w-4" aria-hidden="true" />
+				</Button>
+			{:else}
+				<div
+					bind:this={searchWrap}
+					onfocusout={(e) => {
+						if (!playlistQuery.trim() && !searchWrap?.contains(e.relatedTarget as Node | null)) {
+							searchOpen = false;
+						}
+					}}
+					class="flex h-8 w-full items-center gap-1.5 rounded-4xl border border-border bg-input/30 px-2.5 transition-colors focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50"
+				>
+					<HugeiconsIcon
+						icon={Search01Icon}
+						class="h-3.5 w-3.5 shrink-0 text-muted-foreground"
+						aria-hidden="true"
+					/>
+					<input
+						bind:this={searchInput}
+						bind:value={playlistQuery}
+						type="text"
+						placeholder={t('library.search_playlists')}
+						aria-label={t('library.search_playlists')}
+						onkeydown={onSearchKeydown}
+						class="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
+					/>
+					<button
+						type="button"
+						onclick={() => closeSearch(true)}
+						aria-label={t('a11y.close')}
+						title={t('a11y.close')}
+						class="flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+					>
+						<HugeiconsIcon icon={Cancel01Icon} class="h-3.5 w-3.5" aria-hidden="true" />
+					</button>
+				</div>
+			{/if}
+		</div>
 		<!-- `relative z-0` gives the list its own stacking context, which keeps its scrollbar on
 		     screen. Without it, the ⋯ button fading in on a hovered row blanks the thumb on WebKitGTK
 		     for as long as the fade runs (#420, same bug as #343). -->
-		<div class="min-h-0 flex-1 overflow-y-auto relative z-0">
-			{#each playlists as pl, i (pl.id)}
+		<div bind:this={listEl} class="min-h-0 flex-1 overflow-y-auto relative z-0">
+			{#each visiblePlaylists as pl, i (pl.id)}
 				<!-- The ⋯ is a sibling of the link, not a child: a <button> inside an <a> is invalid
 				     HTML. pr-9 keeps the title clear of the button that overlays the row on hover. -->
 				<div class="group/row relative" data-ctx>
@@ -273,12 +394,26 @@
 					</a>
 					<PlaylistMenu item={pl} />
 				</div>
-				{#if pinnedCount && i === pinnedCount - 1}
+				{#if !isFiltering && pinnedCount > 0 && pinnedCount < visiblePlaylists.length && i === pinnedCount - 1}
 					<div class="mx-3 my-1.5 h-px bg-border"></div>
 				{/if}
 			{:else}
 				{#if library.loading}
 					<p class="px-3 py-1.5 text-xs text-muted-foreground">{t('common.loading')}</p>
+				{:else if isFiltering}
+					<div class="flex flex-col items-start gap-1.5 px-3 py-2 text-xs text-muted-foreground">
+						<p>{t('common.no_matches')}</p>
+						<button
+							type="button"
+							onclick={() => {
+								playlistQuery = '';
+								searchInput?.focus();
+							}}
+							class="cursor-pointer rounded-sm font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+						>
+							{t('a11y.clear_search')}
+						</button>
+					</div>
 				{/if}
 			{/each}
 		</div>

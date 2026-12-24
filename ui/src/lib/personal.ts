@@ -477,3 +477,40 @@ export function interleave<T extends { id: string }>(lists: T[][], cap: number):
 	}
 	return out;
 }
+
+// --- Playlist search ---------------------------------------------------------------------------
+
+function normalizeSearch(s: string): string {
+	return s
+		.normalize('NFD')
+		.replace(/[\u0300-\u036f]/g, '')
+		.toLowerCase()
+		.replace(/\s+/g, ' ')
+		.trim();
+}
+
+function matchRank(title: string, query: string): number {
+	if (title === query) return 0;
+	if (title.startsWith(query)) return 1;
+	if (
+		title.includes(` ${query}`) ||
+		title.replace(/^[^\p{L}\p{N}]+/u, '').startsWith(query)
+	) {
+		return 2;
+	}
+	return 3;
+}
+
+/** Filter and rank playlists by normalized title match, preserving input order within each tier. */
+export function filterPlaylists<T extends { title?: string }>(items: T[], query: string): T[] {
+	const q = normalizeSearch(query);
+	if (!q) return items;
+	const ranked: { item: T; rank: number }[] = [];
+	for (const item of items) {
+		const title = normalizeSearch(item.title ?? '');
+		if (!title.includes(q)) continue;
+		ranked.push({ item, rank: matchRank(title, q) });
+	}
+	ranked.sort((a, b) => a.rank - b.rank);
+	return ranked.map((r) => r.item);
+}
